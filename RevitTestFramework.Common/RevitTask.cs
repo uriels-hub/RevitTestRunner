@@ -1,6 +1,5 @@
 using Autodesk.Revit.UI;
-using System.Diagnostics;
-using System.Reflection;
+using System.Collections.Concurrent;
 
 namespace RevitTestFramework.Common;
 
@@ -12,7 +11,6 @@ public class RevitTask : IDisposable
 {
     private readonly ExternalEvent _externalEvent;
     private readonly InternalHandler _handler;
-    private readonly object _lock = new object();
 
     public RevitTask()
     {
@@ -28,13 +26,22 @@ public class RevitTask : IDisposable
         if (func == null)
             throw new ArgumentNullException(nameof(func));
 
-        var tcs = new TaskCompletionSource<TResult>();
+        // The code that awaits the task must not go on inside the external event, on the Revit UI thread:
+        // its continuation runs asynchronously, whether or not that thread has a synchronization context.
+        var tcs = new TaskCompletionSource<TResult>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        lock (_lock)
+        _handler.Enqueue(app =>
         {
-            _handler.Set(func, tcs);
-            _externalEvent.Raise();
-        }
+            try
+            {
+                tcs.TrySetResult(func(app));
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        });
+        _externalEvent.Raise();
 
         return tcs.Task;
     }
@@ -67,48 +74,21 @@ public class RevitTask : IDisposable
     /// </summary>
     private class InternalHandler : IExternalEventHandler
     {
-        private Delegate? _func;
-        private object? _tcs;
+        private readonly ConcurrentQueue<Action<UIApplication>> _requests = new();
 
-        public void Set<TResult>(Func<UIApplication, TResult> func, TaskCompletionSource<TResult> tcs)
+        public void Enqueue(Action<UIApplication> request)
         {
-            _func = func;
-            _tcs = tcs;
+            _requests.Enqueue(request);
         }
 
         public void Execute(UIApplication app)
         {
-            if (_func == null || _tcs == null) return;
-
-            try
+            // A request leaves the queue before it runs, so nothing is cleared after it has completed: a request
+            // that arrives while this one runs stays in the queue. Revit runs a raised event once, however many
+            // times it was raised, so one execution runs all the requests that wait.
+            while (_requests.TryDequeue(out var request))
             {
-                var funcType = _func.GetType();
-                var resultType = funcType.GenericTypeArguments.Length > 1 ? funcType.GenericTypeArguments[1] : typeof(object);
-                var result = _func.DynamicInvoke(app);
-                var tcsType = typeof(TaskCompletionSource<>).MakeGenericType(resultType);
-                var trySetResult = tcsType.GetMethod("TrySetResult", new[] { resultType });
-                trySetResult?.Invoke(_tcs, new[] { result });
-            }
-            catch (Exception ex)
-            {
-                var tcsType = _tcs.GetType();
-                
-                try
-                {
-                    var trySetException = tcsType.GetMethod("TrySetException", new[] { typeof(Exception) });
-                    trySetException?.Invoke(_tcs, [ex]);
-                }
-                catch (Exception setEx)
-                {
-                    // If setting the exception fails, we can log it or handle it as needed.
-                    // This is a fallback to ensure we don't leave the TaskCompletionSource in an uncompleted state.
-                    Trace.WriteLine($"Failed to set exception on TaskCompletionSource: {setEx.Message}");
-                }
-            }
-            finally
-            {
-                _func = null;
-                _tcs = null;
+                request(app);
             }
         }
 

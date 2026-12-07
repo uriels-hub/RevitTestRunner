@@ -2,6 +2,13 @@
 
 **RevitXunit.TestAdapter** lets you write xUnit tests that run inside Autodesk Revit, load models, access the full Revit API, and report results to Visual Studio or CI/CD. It is ideal for BIM developers who want reliable, automated Revit add-in testing.
 
+> **Unofficial .NET 10 build.** This package is built from the `net10` branch of
+> [uriels-hub/RevitTestRunner](https://github.com/uriels-hub/RevitTestRunner/tree/net10), a fork of
+> [kristoffer-tungland/RevitTestRunner](https://github.com/kristoffer-tungland/RevitTestRunner). It targets
+> `net10.0-windows` and carries the version `<Revit year>.10.0`. It includes the upstream pull request 20, which is
+> not merged. The packages of the same name on nuget.org are the upstream ones, built for .NET 8. This build has
+> not been run inside Revit.
+
 ---
 
 ## Getting Started
@@ -17,7 +24,7 @@ Or use this example test project file:
 ```xml
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <IsTestProject>true</IsTestProject>
     <RevitVersion>2025</RevitVersion>
   </PropertyGroup>
@@ -165,6 +172,7 @@ You can specify the Revit file path in `[RevitFact]` using:
   - `%USERPROFILE%` (e.g. `%USERPROFILE%\Documents\Revit\MyModel.rvt`)
 - **Version placeholders**:
   - `{RevitVersion}` is replaced with the actual Revit version at runtime
+  - `{RevitInstallPath}` is replaced with the folder where Revit is installed, read from the registry
 
 **Examples:**
 ```csharp
@@ -240,8 +248,8 @@ public void OpenSpecificWorksets(Document document)
 ---
 
 ## Requirements
-- Autodesk Revit 2025+
-- .NET 8.0
+- Autodesk Revit 2025+, in a release that runs on .NET 10
+- .NET 10
 - Visual Studio or `dotnet test`
 - .NET Framework 4.8 (for debugger helper)
 

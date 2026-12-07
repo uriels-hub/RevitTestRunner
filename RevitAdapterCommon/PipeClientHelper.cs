@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Linq;
 using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -359,12 +360,51 @@ public static class PipeClientHelper
     public record RevitConnectionResult(NamedPipeClientStream Client, int ProcessId);
 
     /// <summary>
-    /// Gets the default Revit executable path for a given version
+    /// Gets the Revit executable path for a given version, first consulting the Windows registry
+    /// and falling back to the conventional default install location.
+    /// Registry layout: HKLM\SOFTWARE\Autodesk\Revit\{year}\REVIT-XX:LLLL → InstallationLocation
     /// </summary>
     /// <param name="revitVersion">The Revit version (e.g., "2025")</param>
     /// <returns>The path to Revit.exe</returns>
     private static string GetRevitExecutablePath(string revitVersion)
     {
+        // Try registry: HKLM\SOFTWARE\Autodesk\Revit\{version}
+        // Subkeys named REVIT-XX:LLLL (product + language code) carry InstallationLocation.
+        string[] registryRoots =
+        [
+            $@"SOFTWARE\Autodesk\Revit\{revitVersion}",
+            $@"SOFTWARE\WOW6432Node\Autodesk\Revit\{revitVersion}"
+        ];
+
+        foreach (var registryPath in registryRoots)
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(registryPath);
+                if (key == null) continue;
+
+                foreach (var subKeyName in key.GetSubKeyNames())
+                {
+                    // Match subkeys like "REVIT-05:0409" (product code : language code)
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(subKeyName, @"^REVIT-\w+:\w+$"))
+                        continue;
+
+                    using var subKey = key.OpenSubKey(subKeyName);
+                    var installLocation = subKey?.GetValue("InstallationLocation") as string;
+                    if (string.IsNullOrEmpty(installLocation)) continue;
+
+                    var candidate = Path.Combine(installLocation, "Revit.exe");
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+            }
+            catch (Exception)
+            {
+                // Registry access failure — try next root or fall back to default
+            }
+        }
+
+        // Fall back to the conventional default location
         return $@"C:\Program Files\Autodesk\Revit {revitVersion}\Revit.exe";
     }
 
@@ -453,10 +493,11 @@ public static class PipeClientHelper
     /// Waits for the Revit process to initialize its test infrastructure and become available for pipe connections
     /// </summary>
     /// <param name="revitProcess">The Revit process to wait for</param>
+    /// <param name="normalizedAddinVersion">Normalized version string derived from the addin DLL filename</param>
     /// <param name="logger">Optional logger for sending informational messages</param>
     /// <param name="maxWaitTimeMs">Maximum time to wait in milliseconds</param>
     /// <returns>True if the pipe becomes available, false if timeout occurs</returns>
-    private static bool WaitForRevitPipeAvailability(Process revitProcess, ILogger? logger, int maxWaitTimeMs = 60000)
+    private static bool WaitForRevitPipeAvailability(Process revitProcess, string normalizedAddinVersion, ILogger? logger, int maxWaitTimeMs = 60000)
     {
         logger?.LogInformation("PipeClientHelper: Waiting for Revit test infrastructure to initialize...");
 
@@ -473,11 +514,8 @@ public static class PipeClientHelper
 
             try
             {
-                // Try to construct the pipe name for this process
-                var assembly = System.Reflection.Assembly.GetExecutingAssembly();
-                var version = assembly.GetName().Version;
-                var assemblyVersion = version != null ? $"{version.Major}.{version.Minor}.{version.Build}" : "2025.0.0";
-                var pipeName = PipeNaming.GetPipeName(assemblyVersion, revitProcess.Id);
+                // Use the addin's normalized version (from its filename) for the pipe name
+                var pipeName = PipeNaming.GetPipeName(normalizedAddinVersion, revitProcess.Id);
 
                 logger?.LogInformation($"PipeClientHelper: Checking for pipe availability: '{pipeName}'");
 
@@ -509,402 +547,404 @@ public static class PipeClientHelper
     /// Ensures the Revit addin is installed before attempting to connect
     /// </summary>
     /// <param name="revitVersion">The Revit version to install for</param>
+    /// <param name="normalizedAddinVersion">Normalized version derived from the addin DLL filename</param>
+    /// <param name="addinAssemblyPath">Path to the RevitAddin.Xunit DLL (may be null)</param>
+    /// <param name="commonTool">Path to RevitTestFramework.Common.exe (may be null)</param>
     /// <param name="logger">Optional logger for informational messages</param>
     /// <returns>True if addin is installed or was successfully installed, false otherwise</returns>
-    private static bool EnsureRevitAddinInstalled(string revitVersion, ILogger? logger)
+    private static bool EnsureRevitAddinInstalled(string revitVersion, string normalizedAddinVersion, string? addinAssemblyPath, string? commonTool, ILogger? logger)
     {
         try
         {
             logger?.LogInformation($"PipeClientHelper: Checking if Revit addin is installed for version {revitVersion}");
 
-            // Get the assembly version to construct the correct manifest filename
-            var assembly = System.Reflection.Assembly.GetExecutingAssembly();
-            var version = assembly.GetName().Version;
-            var assemblyVersion = version != null ? $"{version.Major}.{version.Minor}.{version.Build}" : "2025.0.0";
-
-            // Check if addin manifest exists (using versioned naming convention)
+            // Construct the manifest file path
             var addinDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "Autodesk", "Revit", "Addins", revitVersion);
-            var manifestPath = Path.Combine(addinDir, $"RevitAddin.Xunit.{assemblyVersion}.addin");
+                                      "Autodesk", "Revit", "Addins", revitVersion);
+            var manifestFile = Path.Combine(addinDir, $"RevitAddin.Xunit.{normalizedAddinVersion}.addin");
 
-            if (File.Exists(manifestPath))
+            if (File.Exists(manifestFile))
             {
-                logger?.LogInformation($"PipeClientHelper: Revit addin manifest found at {manifestPath}");
+                logger?.LogInformation($"PipeClientHelper: Revit addin manifest found: {manifestFile}");
                 return true;
             }
 
-            logger?.LogInformation($"PipeClientHelper: Revit addin not found at {manifestPath} - attempting automatic installation");
+            logger?.LogInformation($"PipeClientHelper: Revit addin manifest not found at: {manifestFile}");
+            logger?.LogInformation("PipeClientHelper: Attempting to install addin automatically...");
 
-            // Look for RevitAddin files in the current directory or subdirectories
-            var revitAddinPath = FindRevitAddinPath(assemblyVersion, logger);
-            if (string.IsNullOrEmpty(revitAddinPath))
+            if (string.IsNullOrEmpty(commonTool))
             {
-                logger?.LogError("PipeClientHelper: RevitAddin files not found - cannot install addin automatically");
+                logger?.LogError("PipeClientHelper: Could not find RevitTestFramework.Common.exe tool for automatic addin installation");
                 return false;
             }
 
-            // Try to install using the PowerShell script first
-            if (TryInstallUsingPowerShellScript(revitAddinPath, logger))
-            {
-                logger?.LogInformation("PipeClientHelper: Successfully installed Revit addin using PowerShell script");
-                return true;
-            }
-
-            // Fallback to direct installation using RevitTestFramework.Common.exe
-            if (TryInstallUsingCommonTool(revitAddinPath, revitVersion, logger))
-            {
-                logger?.LogInformation("PipeClientHelper: Successfully installed Revit addin using common tool");
-                return true;
-            }
-
-            logger?.LogError("PipeClientHelper: Failed to install Revit addin automatically");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            logger?.LogError($"PipeClientHelper: Error ensuring Revit addin installation: {ex.Message}");
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Finds the RevitAddin installation files in the current directory or subdirectories
-    /// </summary>
-    /// <param name="logger">Optional logger for diagnostic information</param>
-    /// <returns>Path to RevitAddin directory containing installation files, or null if not found</returns>
-    private static string? FindRevitAddinPath(string assemblyVersion, ILogger? logger)
-    {
-        try
-        {
-            var configuration = AppDomain.CurrentDomain.BaseDirectory.Contains("Debug", StringComparison.OrdinalIgnoreCase)
-            ? "Debug"
-            : "Release";
-
-            var searchDirectories = new[]
-            {
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "RevitAddin.Xunit", "bin", configuration, "net8.0"),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "content","RevitAddin"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget","packages","revitxunit.testadapter", assemblyVersion,"content","RevitAddin")
-            };
-
-            foreach (var searchDir in searchDirectories.Where(d => !string.IsNullOrEmpty(d)))
-            {
-                logger?.LogInformation($"PipeClientHelper: Searching for RevitAddin files in: {searchDir}");
-
-                // Also look for files directly in the search directory
-                var requiredFiles = new[] { "RevitTestFramework.Common.exe", "Install-RevitXunitAddin.ps1" };
-                if (requiredFiles.All(file => File.Exists(Path.Combine(searchDir!, file))))
-                {
-                    logger?.LogInformation($"PipeClientHelper: Found RevitAddin files in directory: {searchDir}");
-                    return searchDir;
-                }
-            }
-
-            logger?.LogInformation("PipeClientHelper: RevitAddin files not found in any search directory");
-            return null;
-        }
-        catch (Exception ex)
-        {
-            logger?.LogInformation($"PipeClientHelper: Error searching for RevitAddin files: {ex.Message}");
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Attempts to install the Revit addin using the PowerShell installation script
-    /// </summary>
-    /// <param name="revitAddinPath">Path to the RevitAddin directory</param>
-    /// <param name="logger">Optional logger for diagnostic information</param>
-    /// <returns>True if installation was successful, false otherwise</returns>
-    private static bool TryInstallUsingPowerShellScript(string revitAddinPath, ILogger? logger)
-    {
-        try
-        {
-            var scriptPath = Path.Combine(revitAddinPath, "Install-RevitXunitAddin.ps1");
-            if (!File.Exists(scriptPath))
-            {
-                logger?.LogInformation("PipeClientHelper: PowerShell installation script not found");
-                return false;
-            }
-
-            var revitAddinXunitAssemblyNameLookup = "RevitAddin.Xunit.*.dll";
-            var assemblyPath = Directory.GetFiles(revitAddinPath, revitAddinXunitAssemblyNameLookup)
-                .FirstOrDefault();
-
-            if (!File.Exists(assemblyPath))
-            {
-                logger?.LogInformation("PipeClientHelper: RevitTestFramework.Common.exe not found");
-                return false;
-            }
-
-            logger?.LogInformation($"PipeClientHelper: Running PowerShell installation script: {scriptPath}");
+            // Run the tool to generate the addin manifest
+            var arguments = string.IsNullOrEmpty(addinAssemblyPath)
+                ? $"generate-manifest --output \"{addinDir}\""
+                : $"generate-manifest --output \"{addinDir}\" --assembly \"{addinAssemblyPath}\"";
+            logger?.LogInformation($"PipeClientHelper: Running addin installation: {commonTool} {arguments}");
 
             var psi = new ProcessStartInfo
             {
-                FileName = "powershell.exe",
-                Arguments = $"-ExecutionPolicy Bypass -File \"{scriptPath}\" \"{assemblyPath}\"",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                WorkingDirectory = revitAddinPath
-            };
-
-            using var process = Process.Start(psi);
-            if (process == null)
-            {
-                logger?.LogInformation("PipeClientHelper: Failed to start PowerShell process");
-                return false;
-            }
-
-            bool completed = process.WaitForExit(30000); // 30 second timeout
-            if (!completed)
-            {
-                try
-                {
-                    process.Kill();
-                }
-                catch { }
-                logger?.LogInformation("PipeClientHelper: PowerShell installation script timed out");
-                return false;
-            }
-
-            var output = process.StandardOutput.ReadToEnd();
-            var error = process.StandardError.ReadToEnd();
-
-            if (process.ExitCode == 0)
-            {
-                logger?.LogInformation("PipeClientHelper: PowerShell installation completed successfully");
-                if (!string.IsNullOrEmpty(output))
-                {
-                    logger?.LogInformation($"PipeClientHelper: Script output: {output.Trim()}");
-                }
-                return true;
-            }
-            else
-            {
-                logger?.LogInformation($"PipeClientHelper: PowerShell installation failed with exit code {process.ExitCode}");
-                if (!string.IsNullOrEmpty(error))
-                {
-                    logger?.LogInformation($"PipeClientHelper: Script error: {error.Trim()}");
-                }
-                return false;
-            }
-        }
-        catch (Exception ex)
-        {
-            logger?.LogInformation($"PipeClientHelper: Error running PowerShell installation script: {ex.Message}");
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Attempts to install the Revit addin using RevitTestFramework.Common.exe
-    /// </summary>
-    /// <param name="revitAddinPath">Path to the RevitAddin directory</param>
-    /// <param name="revitVersion">The Revit version to install for</param>
-    /// <param name="logger">Optional logger for diagnostic information</param>
-    /// <returns>True if installation was successful, false otherwise</returns>
-    private static bool TryInstallUsingCommonTool(string revitAddinPath, string revitVersion, ILogger? logger)
-    {
-        try
-        {
-            var commonToolPath = Path.Combine(revitAddinPath, "RevitTestFramework.Common.exe");
-            if (!File.Exists(commonToolPath))
-            {
-                logger?.LogInformation("PipeClientHelper: RevitTestFramework.Common.exe not found");
-                return false;
-            }
-
-            var assemblyPath = Path.Combine(revitAddinPath, "RevitAddin.Xunit.dll");
-            if (!File.Exists(assemblyPath))
-            {
-                logger?.LogInformation("PipeClientHelper: RevitAddin.Xunit.dll not found");
-                return false;
-            }
-
-            // Extract assembly version from the assembly filename or use default
-            var assemblyName = Path.GetFileNameWithoutExtension(assemblyPath);
-            var assemblyVersion = $"{revitVersion}.0.0"; // Default format
-
-            // Try to extract version from filename if it follows the expected pattern
-            var versionMatches = System.Text.RegularExpressions.Regex.Match(assemblyName, @"RevitAddin\.Xunit\.(?<version>\d+\.\d+\.\d+)");
-            if (versionMatches.Success)
-            {
-                assemblyVersion = versionMatches.Groups["version"].Value;
-            }
-
-            var addinDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "Autodesk", "Revit", "Addins", revitVersion);
-
-            logger?.LogInformation($"PipeClientHelper: Running manifest generation tool: {commonToolPath}");
-
-            var arguments = $"generate-manifest --assembly \"{assemblyPath}\" --assembly-version \"{assemblyVersion}\" --output \"{addinDir}\"";
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = commonToolPath,
+                FileName = commonTool,
                 Arguments = arguments,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                CreateNoWindow = true,
-                WorkingDirectory = revitAddinPath
+                CreateNoWindow = true
             };
 
             using var process = Process.Start(psi);
-            if (process == null)
+            if (process != null)
             {
-                logger?.LogInformation("PipeClientHelper: Failed to start manifest generation tool");
-                return false;
-            }
+                string output = process.StandardOutput.ReadToEnd();
+                string error = process.StandardError.ReadToEnd();
 
-            bool completed = process.WaitForExit(30000); // 30 second timeout
-            if (!completed)
-            {
-                try
+                process.WaitForExit();
+
+                if (process.ExitCode == 0)
                 {
-                    process.Kill();
+                    logger?.LogInformation("PipeClientHelper: Addin installation completed successfully");
+                    if (!string.IsNullOrEmpty(output))
+                    {
+                        logger?.LogInformation($"PipeClientHelper: Installation output: {output}");
+                    }
+                    return true;
                 }
-                catch { }
-                logger?.LogInformation("PipeClientHelper: Manifest generation tool timed out");
-                return false;
-            }
-
-            var output = process.StandardOutput.ReadToEnd();
-            var error = process.StandardError.ReadToEnd();
-
-            if (process.ExitCode == 0)
-            {
-                logger?.LogInformation("PipeClientHelper: Manifest generation completed successfully");
-                if (!string.IsNullOrEmpty(output))
+                else
                 {
-                    logger?.LogInformation($"PipeClientHelper: Tool output: {output.Trim()}");
+                    logger?.LogError($"PipeClientHelper: Addin installation failed with exit code {process.ExitCode}");
+                    if (!string.IsNullOrEmpty(error))
+                    {
+                        logger?.LogError($"PipeClientHelper: Installation error: {error}");
+                    }
+                    return false;
                 }
-                return true;
             }
             else
             {
-                logger?.LogInformation($"PipeClientHelper: Manifest generation failed with exit code {process.ExitCode}");
-                if (!string.IsNullOrEmpty(error))
-                {
-                    logger?.LogInformation($"PipeClientHelper: Tool error: {error.Trim()}");
-                }
+                logger?.LogError("PipeClientHelper: Failed to start addin installation process");
                 return false;
             }
         }
         catch (Exception ex)
         {
-            logger?.LogInformation($"PipeClientHelper: Error running manifest generation tool: {ex.Message}");
+            logger?.LogError($"PipeClientHelper: Error during addin installation: {ex.Message}");
             return false;
         }
     }
 
     /// <summary>
-    /// Connects to a Revit process and returns both the connection and the process ID
-    /// If no running Revit process is found, launches a new hidden instance.
+    /// Finds the RevitTestFramework.Common.exe tool for automatic addin installation
     /// </summary>
-    /// <param name="revitVersion">The Revit version to connect to (used for process selection)</param>
-    /// <param name="logger">Optional logger for sending informational messages to test console</param>
-    /// <returns>Connection result with client stream and process ID</returns>
-    public static RevitConnectionResult ConnectToRevitWithProcessId(string revitVersion, ILogger? logger)
+    /// <param name="logger">Optional logger for informational messages</param>
+    /// <returns>Path to the tool, or null if not found</returns>
+    private static string? FindRevitTestFrameworkCommonTool(ILogger? logger)
     {
-        // First, ensure the Revit addin is installed
-        if (!EnsureRevitAddinInstalled(revitVersion, logger))
+        var assembly = System.Reflection.Assembly.GetExecutingAssembly();
+        string assemblyDirectory = Path.GetDirectoryName(assembly.Location) ?? throw new InvalidOperationException("Could not determine assembly location");
+        // Use the raw informational version (lowercased, build-metadata stripped) for the NuGet cache
+        // path. The NuGet cache folder uses the original package version string without the +<sha>
+        // build metadata suffix (e.g. "2027.1.1-pullrequest0020.12").
+        var rawInformationalVersion = PipeNaming.GetAssemblyInformationalVersion(assembly)
+            .ToLowerInvariant()
+            .Split('+')[0];
+        var nugetCachePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                                          ".nuget", "packages", "revitxunit.testadapter", rawInformationalVersion, "content", "RevitAddin");
+
+        // Try to find RevitTestFramework.Common.exe in various locations
+        var searchLocations = new[]
         {
-            throw new InvalidOperationException($"Failed to ensure Revit addin is installed for version {revitVersion}. Please install the RevitAddin.Xunit manually before running tests.");
-        }
+            // Same directory as current assembly — works when RevitTestFramework.Common.exe is
+            // included in build/{tfm}/ of the NuGet package and copied to output via props.
+            assemblyDirectory,
+#if DEBUG
+            // Relative path for project-reference (non-NuGet) builds in debug mode
+            Path.Combine(assemblyDirectory, "..", "..", "..", "..", "RevitAddin.Xunit", "bin", "Debug", "net10.0-windows7.0"),
+#endif
+            // NuGet package cache fallback
+            nugetCachePath
+        };
 
-        var exceptions = new List<Exception>();
-        var revitProcesses = Process.GetProcessesByName("Revit");
-
-        logger?.LogInformation($"PipeClientHelper: Found {revitProcesses.Length} running Revit process(es)");
-
-            var revitVersionName = revitVersion.Substring(2, 2); // Get the last two digits of the version (e.g., "25" for "2025")
-
-        // Try to connect to each existing Revit process using the new naming format
-        foreach (var proc in revitProcesses)
+        foreach (var location in searchLocations.Where(l => !string.IsNullOrEmpty(l)))
         {
-            logger?.LogInformation($"PipeClientHelper: Attempting to connect to Revit process ID {proc.Id}");
-
-            var procVersioname = proc.MainModule?.FileVersionInfo.FileMajorPart; // equals 25 for revitVersion 2025
-
-            if (procVersioname == null || !procVersioname.Value.ToString().Equals(revitVersionName, StringComparison.OrdinalIgnoreCase))
-            {
-                logger?.LogInformation($"PipeClientHelper: Skipping Revit process {proc.Id} with version {procVersioname}");
-                continue; // Skip processes that don't match the requested version
-            }
-
             try
             {
-                // Try with the current assembly version and the specific process ID
-                var assembly = System.Reflection.Assembly.GetExecutingAssembly();
-                var version = assembly.GetName().Version;
-                var assemblyVersion = version != null ? $"{version.Major}.{version.Minor}.{version.Build}" : "2025.0.0";
-                var pipeName = PipeNaming.GetPipeName(assemblyVersion, proc.Id);
-
-                logger?.LogInformation($"PipeClientHelper: Trying to connect to pipe: '{pipeName}'");
-
-                var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
-                try
+                if (Directory.Exists(location))
                 {
-                    client.Connect(100);
-                    logger?.LogInformation($"PipeClientHelper: Successfully connected to Revit process {proc.Id} via pipe '{pipeName}'");
-                    return new RevitConnectionResult(client, proc.Id);
-                }
-                catch (Exception ex)
-                {
-                    var errorMsg = $"Failed to connect to pipe '{pipeName}' for process {proc.Id}";
-                    logger?.LogInformation($"PipeClientHelper: {errorMsg}: {ex.Message}");
-                    exceptions.Add(new Exception(errorMsg, ex));
-                    client.Dispose();
+                    var toolFiles = Directory.GetFiles(location, "RevitTestFramework.Common*.exe");
+                    if (toolFiles.Length > 0)
+                    {
+                        logger?.LogInformation($"PipeClientHelper: Found RevitTestFramework.Common tool at: {toolFiles[0]}");
+                        return toolFiles[0];
+                    }
                 }
             }
             catch (Exception ex)
             {
-                var errorMsg = $"Error creating pipe name for process {proc.Id}";
-                logger?.LogInformation($"PipeClientHelper: {errorMsg}: {ex.Message}");
-                exceptions.Add(new Exception(errorMsg, ex));
+                logger?.LogError($"PipeClientHelper: Error searching for tool in {location}: {ex.Message}");
             }
         }
 
-        // No existing process found or connection failed - launch a new hidden Revit instance
-        logger?.LogInformation($"PipeClientHelper: No suitable Revit process found. Launching new hidden Revit {revitVersion} instance...");
+        logger?.LogError("PipeClientHelper: RevitTestFramework.Common.exe not found in any search location");
+        return null;
+    }
 
-        try
+    /// <summary>
+    /// Finds the RevitAddin.Xunit assembly for use with generate-manifest --assembly
+    /// </summary>
+    private static string? FindRevitAddinXunitAssembly(string revitVersion, string? commonToolPath, ILogger? logger)
+    {
+        var assembly = System.Reflection.Assembly.GetExecutingAssembly();
+        string assemblyDirectory = Path.GetDirectoryName(assembly.Location) ?? "";
+
+        var searchLocations = new List<string> { assemblyDirectory };
+
+        // If we know where the common tool is AND it's in a NuGet cache build/{tfm} folder,
+        // derive content/RevitAddin from the package version directory.
+        // Tool path: .nuget/packages/revitxunit.testadapter/{version}/build/{tfm}/RevitTestFramework.Common.exe
+        // Content path: .nuget/packages/revitxunit.testadapter/{version}/content/RevitAddin/
+        if (!string.IsNullOrEmpty(commonToolPath))
         {
-            var newRevitProcess = LaunchHiddenRevit(revitVersion, logger);
-
-            // Wait for the test infrastructure to be ready
-            if (!WaitForRevitPipeAvailability(newRevitProcess, logger))
+            var toolDir = Path.GetDirectoryName(commonToolPath); // .../build/{tfm} or output dir
+            if (toolDir != null)
             {
-                newRevitProcess.Kill();
-                UntrackRevitProcess(newRevitProcess.Id);
-                throw new InvalidOperationException("Revit test infrastructure failed to initialize within the timeout period");
+                // Check two levels up (build/{tfm}) to see if it's a NuGet package structure
+                var buildDir = Path.GetDirectoryName(toolDir);
+                if (buildDir != null && Path.GetFileName(buildDir).Equals("build", StringComparison.OrdinalIgnoreCase))
+                {
+                    var packageVersionDir = Path.GetDirectoryName(buildDir);
+                    if (packageVersionDir != null)
+                    {
+                        searchLocations.Add(Path.Combine(packageVersionDir, "content", "RevitAddin"));
+                    }
+                }
+            }
+        }
+
+        // Also search NuGet package cache using the raw informational version
+        var rawInformationalVersion = PipeNaming.GetAssemblyInformationalVersion(assembly)
+            .ToLowerInvariant()
+            .Split('+')[0];
+        if (rawInformationalVersion.StartsWith(revitVersion + ".", StringComparison.OrdinalIgnoreCase))
+        {
+            var nugetContentPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".nuget", "packages", "revitxunit.testadapter", rawInformationalVersion, "content", "RevitAddin");
+            searchLocations.Add(nugetContentPath);
+        }
+
+        // Also try scanning all versions of the package in NuGet cache
+        // Prefer versions matching the requested Revit year.
+        var revitYearPrefix = revitVersion + ".";
+        var nugetPackagePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".nuget", "packages", "revitxunit.testadapter");
+        if (Directory.Exists(nugetPackagePath))
+        {
+            // Put matching Revit-year versions first
+            var versionDirs = Directory.GetDirectories(nugetPackagePath)
+                .OrderByDescending(d => Path.GetFileName(d).StartsWith(revitYearPrefix, StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(d => d);
+            foreach (var versionDir in versionDirs)
+            {
+                searchLocations.Add(Path.Combine(versionDir, "content", "RevitAddin"));
+            }
+        }
+
+        foreach (var location in searchLocations.Where(l => !string.IsNullOrEmpty(l)))
+        {
+            try
+            {
+                if (!Directory.Exists(location)) continue;
+                var matches = Directory.GetFiles(location, "RevitAddin.Xunit*.dll");
+                if (matches.Length > 0)
+                {
+                    logger?.LogInformation($"PipeClientHelper: Found RevitAddin.Xunit assembly at: {matches[0]}");
+                    return matches[0];
+                }
+            }
+            catch { }
+        }
+        logger?.LogInformation("PipeClientHelper: RevitAddin.Xunit assembly not found; tool will auto-detect");
+        return null;
+    }
+
+    /// <summary>
+    /// Finds the RevitDebuggerHelper.exe for debugger operations
+    /// </summary>
+    /// <param name="logger">Optional logger for informational messages</param>
+    /// <returns>Path to the debugger helper, or null if not found</returns>
+    private static string? FindDebuggerHelper(ILogger? logger)
+    {
+        var configuration = AppDomain.CurrentDomain.BaseDirectory.Contains("Debug", StringComparison.OrdinalIgnoreCase)
+             ? "Debug"
+             : "Release";
+
+        // Look for the helper executable in common locations
+        var helperPaths = new[]
+        {
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RevitDebuggerHelper.exe"),
+            // Navigate from test assembly location to workspace root, then to helper
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "RevitDebuggerHelper", "bin", configuration, "net48", "RevitDebuggerHelper.exe"),
+            "RevitDebuggerHelper.exe", // Try PATH
+        };
+
+        foreach (var path in helperPaths)
+        {
+            if (File.Exists(path))
+            {
+                logger?.LogInformation($"PipeClientHelper: Found helper at: {path}");
+                return path;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Connects to an existing Revit instance or launches a new one
+    /// </summary>
+    /// <param name="revitVersion">The Revit version to connect to</param>
+    /// <param name="logger">Optional logger for informational messages</param>
+    /// <returns>Connection result with client stream and process ID</returns>
+    public static RevitConnectionResult ConnectOrLaunchRevit(string revitVersion, ILogger? logger)
+    {
+        logger?.LogInformation($"PipeClientHelper: Attempting to connect to Revit {revitVersion}");
+
+        // Discover the addin DLL and derive the normalized version from its filename.
+        // Both the client (here) and the server (IsolatedPipeServerHandler) use the filename
+        // to get a Revit-year-prefixed version (e.g. 2027.1.1.2012), which ensures that
+        // versions are globally unique across Revit years and supports PR builds.
+        var commonTool = FindRevitTestFrameworkCommonTool(logger);
+        var addinDllPath = FindRevitAddinXunitAssembly(revitVersion, commonTool, logger);
+        var normalizedAddinVersion = GetNormalizedVersionFromAddinPath(addinDllPath, logger);
+        logger?.LogInformation($"PipeClientHelper: Using addin version: {normalizedAddinVersion}");
+
+        // Ensure the addin is installed
+        if (!EnsureRevitAddinInstalled(revitVersion, normalizedAddinVersion, addinDllPath, commonTool, logger))
+        {
+            throw new InvalidOperationException($"Failed to ensure Revit addin is installed for version {revitVersion}");
+        }
+
+        // Try to connect to existing Revit instances first
+        var existingConnection = ConnectToExistingRevitInstance(normalizedAddinVersion, logger);
+        if (existingConnection != null)
+        {
+            return existingConnection;
+        }
+
+        // No existing instance found, launch a new one
+        logger?.LogInformation("PipeClientHelper: No existing Revit instance found, launching new instance");
+        var revitProcess = LaunchHiddenRevit(revitVersion, logger);
+
+        // Wait for the test infrastructure to be available
+        if (!WaitForRevitPipeAvailability(revitProcess, normalizedAddinVersion, logger))
+        {
+            // Clean up the launched process if pipe isn't available
+            try
+            {
+                revitProcess.Kill();
+                UntrackRevitProcess(revitProcess.Id);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogError($"PipeClientHelper: Error cleaning up failed Revit process: {ex.Message}");
             }
 
-            // Now try to connect to the new process
-            var assembly = System.Reflection.Assembly.GetExecutingAssembly();
-            var version = assembly.GetName().Version;
-            var assemblyVersion = version != null ? $"{version.Major}.{version.Minor}.{version.Build}" : "2025.0.0";
-            var pipeName = PipeNaming.GetPipeName(assemblyVersion, newRevitProcess.Id);
+            throw new InvalidOperationException("Revit test infrastructure failed to initialize");
+        }
 
-            logger?.LogInformation($"PipeClientHelper: Connecting to newly launched Revit via pipe: '{pipeName}'");
+        // Connect to the newly launched instance
+        var newConnection = ConnectToSpecificRevitProcess(revitProcess.Id, normalizedAddinVersion, logger);
+        if (newConnection == null)
+        {
+            throw new InvalidOperationException($"Failed to connect to newly launched Revit process {revitProcess.Id}");
+        }
 
-            var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
-            client.Connect(5000); // Give it more time for the new process
+        return newConnection;
+    }
 
-            logger?.LogInformation($"PipeClientHelper: Successfully connected to newly launched Revit process {newRevitProcess.Id}");
-            return new RevitConnectionResult(client, newRevitProcess.Id);
+    /// <summary>
+    /// Returns the normalized version string derived from the addin DLL's filename.
+    /// Falls back to the Contracts assembly version when no addin DLL is available.
+    /// </summary>
+    private static string GetNormalizedVersionFromAddinPath(string? addinDllPath, ILogger? logger)
+    {
+        if (!string.IsNullOrEmpty(addinDllPath) && File.Exists(addinDllPath))
+        {
+            var rawVersion = PipeNaming.GetVersionFromAssemblyFile(addinDllPath);
+            return VersionNormalizationUtils.NormalizeVersion(rawVersion);
+        }
+        logger?.LogInformation("PipeClientHelper: Addin DLL not found; falling back to Contracts assembly version");
+        return GetCurrentAssemblyVersion();
+    }
+
+    /// <summary>
+    /// Attempts to connect to an existing Revit instance using the given addin version.
+    /// </summary>
+    /// <param name="normalizedAddinVersion">Normalized version derived from the addin DLL filename</param>
+    /// <param name="logger">Optional logger for informational messages</param>
+    /// <returns>Connection result if successful, null if no suitable instance found</returns>
+    private static RevitConnectionResult? ConnectToExistingRevitInstance(string normalizedAddinVersion, ILogger? logger)
+    {
+        try
+        {
+            var revitProcesses = Process.GetProcessesByName("Revit");
+            logger?.LogInformation($"PipeClientHelper: Found {revitProcesses.Length} running Revit processes");
+
+            foreach (var process in revitProcesses)
+            {
+                try
+                {
+                    var connection = ConnectToSpecificRevitProcess(process.Id, normalizedAddinVersion, logger);
+                    if (connection != null)
+                    {
+                        logger?.LogInformation($"PipeClientHelper: Successfully connected to existing Revit process {process.Id}");
+                        return connection;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger?.LogError($"PipeClientHelper: Failed to connect to Revit process {process.Id}: {ex.Message}");
+                }
+            }
         }
         catch (Exception ex)
         {
-            logger?.LogError($"PipeClientHelper: Failed to launch and connect to new Revit instance: {ex.Message}");
-            exceptions.Add(ex);
+            logger?.LogError($"PipeClientHelper: Error finding existing Revit instances: {ex.Message}");
+        }
 
-            // If we reach here, everything failed
-            var aggregateException = new AggregateException("Failed to connect to any Revit process and failed to launch new instance", exceptions);
-            throw new InvalidOperationException($"No Revit process with test pipe found for version {revitVersion} and failed to launch new instance. Tried {exceptions.Count} connections.", aggregateException);
+        return null;
+    }
+
+    /// <summary>
+    /// Attempts to connect to a specific Revit process using the given addin version.
+    /// </summary>
+    /// <param name="processId">The process ID to connect to</param>
+    /// <param name="normalizedAddinVersion">Normalized version derived from the addin DLL filename</param>
+    /// <param name="logger">Optional logger for informational messages</param>
+    /// <returns>Connection result if successful, null if connection failed</returns>
+    private static RevitConnectionResult? ConnectToSpecificRevitProcess(int processId, string normalizedAddinVersion, ILogger? logger)
+    {
+        try
+        {
+            var pipeName = PipeNaming.GetPipeName(normalizedAddinVersion, processId);
+
+            logger?.LogInformation($"PipeClientHelper: Attempting to connect to pipe: {pipeName}");
+
+            var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
+
+            // Try to connect with a reasonable timeout
+            client.Connect(5000); // 5 second timeout
+
+            logger?.LogInformation($"PipeClientHelper: Successfully connected to Revit process {processId}");
+            return new RevitConnectionResult(client, processId);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogError($"PipeClientHelper: Failed to connect to Revit process {processId}: {ex.Message}");
+            return null;
         }
     }
 
@@ -919,7 +959,7 @@ public static class PipeClientHelper
     public static void SendCommandStreaming(PipeCommand command, Action<string> handleLine, CancellationToken cancellationToken, string revitVersion, ILogger? logger)
     {
         using var cancelServer = new NamedPipeServerStream(command.CancelPipe, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-        var connectionResult = ConnectToRevitWithProcessId(revitVersion, logger);
+        var connectionResult = ConnectOrLaunchRevit(revitVersion, logger);
         using var client = connectionResult.Client;
 
         // Track if we attached the debugger so we can detach it later
@@ -1007,6 +1047,9 @@ public static class PipeClientHelper
             });
         });
 
+        // Revit ends its answer with the line "END". If the pipe closes before it, the run is not complete.
+        var endReceived = false;
+
         try
         {
             using var sr = new StreamReader(client);
@@ -1016,6 +1059,7 @@ public static class PipeClientHelper
                 handleLine(line);
                 if (line == "END")
                 {
+                    endReceived = true;
                     logger?.LogInformation("PipeClientHelper: Test execution completed - END signal received");
                     break;
                 }
@@ -1065,6 +1109,15 @@ public static class PipeClientHelper
                 }
             }
         }
+
+        // Without this error, a run that Revit did not finish would count only the results received so far,
+        // and would pass when none of them is a failure. A canceled run has no end signal either: it is not an error.
+        if (!endReceived && !cancellationToken.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(
+                $"Revit (process {connectionResult.ProcessId}) closed the connection before the end of the test run. " +
+                "The results are incomplete: a test without a result did not run or did not finish.");
+        }
     }
 
     /// <summary>
@@ -1106,38 +1159,6 @@ public static class PipeClientHelper
     /// Helper result for debugger helper operations
     /// </summary>
     private record DebuggerHelperResult(bool Success, string? Output, string? Error, int ExitCode);
-
-    /// <summary>
-    /// Finds the RevitDebuggerHelper.exe in common locations
-    /// </summary>
-    /// <param name="logger">Optional logger</param>
-    /// <returns>Path to helper executable or null if not found</returns>
-    private static string? FindDebuggerHelper(ILogger? logger)
-    {
-        var configuration = AppDomain.CurrentDomain.BaseDirectory.Contains("Debug", StringComparison.OrdinalIgnoreCase)
-            ? "Debug"
-            : "Release";
-
-        // Look for the helper executable in common locations
-        var helperPaths = new[]
-        {
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RevitDebuggerHelper.exe"),
-            // Navigate from test assembly location to workspace root, then to helper
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "RevitDebuggerHelper", "bin", configuration, "net48", "RevitDebuggerHelper.exe"),
-            "RevitDebuggerHelper.exe", // Try PATH
-        };
-
-        foreach (var path in helperPaths)
-        {
-            if (File.Exists(path))
-            {
-                logger?.LogInformation($"PipeClientHelper: Found helper at: {path}");
-                return path;
-            }
-        }
-
-        return null;
-    }
 
     /// <summary>
     /// Executes the debugger helper with the specified arguments
@@ -1613,5 +1634,19 @@ public static class PipeClientHelper
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// Gets the normalized assembly version for the current executing assembly
+    /// Uses the informational version (includes pre-release info) with shared normalization utility for consistency
+    /// </summary>
+    /// <returns>Normalized assembly version string suitable for pipe names and manifest files</returns>
+    private static string GetCurrentAssemblyVersion()
+    {
+        // Get the full informational version (includes pre-release info like "2025.1.1-pullrequest0020.10")
+        var assemblyVersion = PipeNaming.GetCurrentAssemblyInformationalVersion();
+
+        // Use the shared normalization utility to ensure consistency (always 4-part versions)
+        return VersionNormalizationUtils.NormalizeVersion(assemblyVersion);
     }
 }

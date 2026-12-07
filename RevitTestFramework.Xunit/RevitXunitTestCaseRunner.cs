@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
@@ -19,11 +20,18 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
 {
     private readonly ExceptionAggregator _aggregator = aggregator;
     private readonly RevitTestConfiguration _configuration = configuration;
+    private readonly string _skipReason = skipReason;
     private static ILogger _logger = FileLogger.ForContext(typeof(RevitXunitTestCaseRunner));
     private static readonly object _loggerLock = new object();
 
     private Document? _document;
     private TransactionGroup? _transactionGroup;
+
+    // The token that the test receives, canceled when the run is canceled or when the timeout of the test expires,
+    // and the token of the timeout alone. The runner itself keeps the cancellation source of the run: a timeout
+    // ends one test, not the run.
+    private CancellationToken? _testCancellation;
+    private CancellationToken _timeoutCancellation;
 
     /// <summary>
     /// Sets a pipe-aware logger for test execution
@@ -159,6 +167,12 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
 
     protected override async Task<RunSummary> RunTestAsync()
     {
+        if (!string.IsNullOrEmpty(_skipReason))
+        {
+            Logger.LogInformation($"Skipping test '{TestCase.TestMethod.Method.Name}': {_skipReason}");
+            return await base.RunTestAsync();
+        }
+
         // Setup timeout if specified
         CancellationTokenSource? timeoutCts = null;
         CancellationTokenSource? combinedCts = null;
@@ -174,6 +188,8 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
         {
             // Use the combined cancellation token source if timeout is configured
             var effectiveCts = combinedCts ?? CancellationTokenSource;
+            _testCancellation = effectiveCts.Token;
+            _timeoutCancellation = timeoutCts?.Token ?? CancellationToken.None;
             
             // Run the test on a background thread to avoid blocking Revit UI
             return await Task.Run(async () =>
@@ -274,7 +290,7 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
 
                     // Now run the test with the prepared document, using our custom runner creation
                     // that includes the effective cancellation token
-                    return await RunTestWithEffectiveCancellationToken(effectiveCts);
+                    return await base.RunTestAsync();
                 }
                 catch (Exception ex)
                 {
@@ -285,8 +301,8 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
                     // Add the unwrapped exception to the aggregator for proper reporting
                     _aggregator.Add(unwrappedException);
                     
-                    // Let the base class handle the exception reporting with effective CTS
-                    return await RunTestWithEffectiveCancellationToken(effectiveCts);
+                    // Let the base class handle the exception reporting
+                    return await base.RunTestAsync();
                 }
                 finally
                 {
@@ -355,41 +371,6 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
     }
 
     /// <summary>
-    /// Runs the test with the effective cancellation token by temporarily replacing the instance's CancellationTokenSource
-    /// </summary>
-    private async Task<RunSummary> RunTestWithEffectiveCancellationToken(CancellationTokenSource effectiveCts)
-    {
-        // Store the original CancellationTokenSource
-        var originalCts = CancellationTokenSource;
-        
-        try
-        {
-            // Temporarily replace the CancellationTokenSource with our effective one (that includes timeout)
-            // This is a bit of a hack, but necessary since XunitTestCaseRunner doesn't allow us to override the CTS
-            var ctsField = typeof(XunitTestCaseRunner).GetField("cancellationTokenSource", 
-                BindingFlags.NonPublic | BindingFlags.Instance);
-            
-            if (ctsField != null)
-            {
-                ctsField.SetValue(this, effectiveCts);
-            }
-            
-            return await base.RunTestAsync();
-        }
-        finally
-        {
-            // Restore the original CancellationTokenSource
-            var ctsField = typeof(XunitTestCaseRunner).GetField("cancellationTokenSource", 
-                BindingFlags.NonPublic | BindingFlags.Instance);
-            
-            if (ctsField != null)
-            {
-                ctsField.SetValue(this, originalCts);
-            }
-        }
-    }
-
-    /// <summary>
     /// Unwraps TargetInvocationException and other wrapper exceptions to get the actual exception
     /// </summary>
     private static Exception UnwrapException(Exception ex)
@@ -423,6 +404,7 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
         CancellationTokenSource cancellationTokenSource)
     {
         var parameters = testMethod.GetParameters();
+        var testCancellation = _testCancellation ?? cancellationTokenSource.Token;
         
         // Replace placeholder values with actual injected values
         for (int i = 0; i < parameters.Length; i++)
@@ -447,14 +429,14 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
             else if (paramType == typeof(CancellationToken))
             {
                 // Inject the current effective CancellationToken (could be timeout-combined)
-                testMethodArguments[i] = cancellationTokenSource.Token;
+                testMethodArguments[i] = testCancellation;
             }
             else if (paramType == typeof(CancellationToken?) || 
                     (paramType.IsGenericType && paramType.GetGenericTypeDefinition() == typeof(Nullable<>) && 
                      Nullable.GetUnderlyingType(paramType) == typeof(CancellationToken)))
             {
                 // Inject the current effective CancellationToken (could be timeout-combined)
-                testMethodArguments[i] = cancellationTokenSource.Token;
+                testMethodArguments[i] = testCancellation;
             }
             else if (!isNullable && testMethodArguments[i] == null)
             {
@@ -467,17 +449,22 @@ public class RevitXunitTestCaseRunner(IXunitTestCase testCase, string displayNam
         }
 
         return new RevitUITestRunner(test, messageBus, testClass, constructorArguments,
-            testMethod, testMethodArguments, skipReason, beforeAfterAttributes, aggregator, cancellationTokenSource);
+            testMethod, testMethodArguments, skipReason, beforeAfterAttributes, aggregator, cancellationTokenSource,
+            testCancellation, _timeoutCancellation, _configuration.Timeout);
     }
 }
 
 /// <summary>
 /// Custom test runner that ensures test method execution happens on UI thread when needed
 /// </summary>
+/// <param name="testCancellation">The token that the test receives: canceled with the run and at the timeout of the test</param>
+/// <param name="timeoutCancellation">The token of the timeout alone</param>
+/// <param name="timeout">The timeout of the test in milliseconds, 0 when it has none</param>
 public class RevitUITestRunner(ITest test, IMessageBus messageBus, Type testClass, object[] constructorArguments,
     MethodInfo testMethod, object?[] testMethodArguments, string skipReason,
     IReadOnlyList<BeforeAfterTestAttribute> beforeAfterAttributes, ExceptionAggregator aggregator,
-    CancellationTokenSource cancellationTokenSource) : XunitTestRunner(test, messageBus, testClass, constructorArguments, testMethod, testMethodArguments,
+    CancellationTokenSource cancellationTokenSource, CancellationToken testCancellation = default,
+    CancellationToken timeoutCancellation = default, int timeout = 0) : XunitTestRunner(test, messageBus, testClass, constructorArguments, testMethod, testMethodArguments,
            skipReason, beforeAfterAttributes, aggregator, cancellationTokenSource)
 {
     private static ILogger _logger = FileLogger.ForContext(typeof(RevitUITestRunner));
@@ -518,12 +505,26 @@ public class RevitUITestRunner(ITest test, IMessageBus messageBus, Type testClas
         }
     }
 
+    /// <summary>
+    /// Says whether a test method goes on after it has returned: it returns a task, or it is an "async void" method.
+    /// </summary>
+    private static bool IsAsynchronous(MethodInfo method)
+    {
+        return typeof(Task).IsAssignableFrom(method.ReturnType) ||
+               (method.ReturnType == typeof(void) && method.GetCustomAttribute<AsyncStateMachineAttribute>() != null);
+    }
+
     protected override async Task<decimal> InvokeTestMethodAsync(ExceptionAggregator aggregator)
     {        
         try
         {
             Exception? exception = null;
             long elapsedMilliseconds = 0;
+
+            // Without a timeout, the token of the test is the token of the run.
+            var effectiveCancellation = testCancellation == default ? CancellationTokenSource.Token : testCancellation;
+            var takesCancellationToken = TestMethod.GetParameters().Any(parameter =>
+                parameter.ParameterType == typeof(CancellationToken) || parameter.ParameterType == typeof(CancellationToken?));
 
             await RevitTestInfrastructure.RevitTask.Run(app =>
             {
@@ -548,18 +549,29 @@ public class RevitUITestRunner(ITest test, IMessageBus messageBus, Type testClas
                     }
 
                     // Check for cancellation before executing test
-                    CancellationTokenSource.Token.ThrowIfCancellationRequested();
+                    effectiveCancellation.ThrowIfCancellationRequested();
 
                     // Create test instance
                     var testInstance = Activator.CreateInstance(TestClass, ConstructorArguments);
 
                     // Invoke the test method directly - no need for runtime argument injection
-                    var result = TestMethod.Invoke(testInstance, TestMethodArguments);
-
-                    // Handle async test methods
-                    if (result is Task task)
+                    if (IsAsynchronous(TestMethod))
                     {
-                        task.Wait(CancellationTokenSource.Token);
+                        // Handle async test methods: this thread runs what the test awaits until the test has
+                        // completed. A plain wait would block the thread that the test may need to go on.
+                        // A test that takes the token is told when to stop, so only a canceled run ends the wait.
+                        // The wait for any other test also ends at the timeout of the test.
+                        var waitCancellation = takesCancellationToken ? CancellationTokenSource.Token : effectiveCancellation;
+                        var task = TestThreadSynchronizationContext.Run(
+                            () => TestMethod.Invoke(testInstance, TestMethodArguments),
+                            waitCancellation);
+
+                        // The task has completed: this only throws what the test threw.
+                        task?.Wait(waitCancellation);
+                    }
+                    else
+                    {
+                        TestMethod.Invoke(testInstance, TestMethodArguments);
                     }
 
                     timer.Stop();
@@ -571,6 +583,14 @@ public class RevitUITestRunner(ITest test, IMessageBus messageBus, Type testClas
                     elapsedMilliseconds = timer.ElapsedMilliseconds;
                     // Unwrap TargetInvocationException to get the actual test exception
                     exception = UnwrapException(ex);
+                }
+
+                // A test that takes the token is told about its timeout and decides how it ends. Any other test
+                // fails when its timeout has expired, whatever its own result: an asynchronous test is no longer
+                // waited for, and a synchronous test, which nothing can stop, has run to its end.
+                if (!takesCancellationToken && timeoutCancellation.IsCancellationRequested)
+                {
+                    exception = new TimeoutException($"Test '{TestMethod.Name}' timed out after {timeout}ms", exception);
                 }
             });
 

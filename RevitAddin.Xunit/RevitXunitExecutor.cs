@@ -194,9 +194,8 @@ public static class RevitXunitExecutor
                     File.WriteAllText(resultsPath, resultXml);
                     
                     pipeAwareLogger.LogInformation($"Test execution completed. Results saved to: {resultsPath}");
-                    
-                    writer.WriteLine("END");
-                    writer.Flush();
+
+                    writer.WriteLinesToPipe("END");
                 }
                 catch (Exception ex)
                 {
@@ -233,9 +232,7 @@ public static class RevitXunitExecutor
 
             // Report the failure
             var json = JsonSerializer.Serialize(failureMessage);
-            writer.WriteLine(json);
-            writer.WriteLine("END");
-            writer.Flush();
+            writer.WriteLinesToPipe(json, "END");
 
             logger.LogDebug("Failure message written to pipe stream");
 
@@ -274,8 +271,7 @@ internal class StreamingXmlTestExecutionVisitor(StreamWriter writer, XElement as
         try
         {
             var json = JsonSerializer.Serialize(msg);
-            _writer.WriteLine(json);
-            _writer.Flush();
+            _writer.WriteLinesToPipe(json);
         }
         catch (ObjectDisposedException)
         {

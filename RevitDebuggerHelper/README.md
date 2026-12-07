@@ -4,7 +4,7 @@ This is a .NET Framework 4.8 console application that enables Visual Studio debu
 
 ## Why This Helper is Needed
 
-The main test framework runs on .NET 8, but Visual Studio's DTE (Development Tools Environment) COM API requires .NET Framework for proper interop. This helper bridges that gap for both attachment and detachment operations, with intelligent Visual Studio instance detection.
+The main test framework runs on .NET 10, but Visual Studio's DTE (Development Tools Environment) COM API requires .NET Framework for proper interop. This helper bridges that gap for both attachment and detachment operations, with intelligent Visual Studio instance detection.
 
 ## Key Features
 

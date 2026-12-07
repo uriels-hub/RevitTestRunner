@@ -181,7 +181,6 @@ public class PipeAwareLogger : ILogger
     private readonly ILogger _fileLogger;
     private readonly StreamWriter? _pipeWriter;
     private readonly string? _source;
-    private readonly object _lockObject = new object();
 
     public PipeAwareLogger(ILogger fileLogger, StreamWriter? pipeWriter, string? source = null)
     {
@@ -235,20 +234,16 @@ public class PipeAwareLogger : ILogger
         }
         try
         {
-            lock (_lockObject)
+            var logMessage = new PipeLogMessage
             {
-                var logMessage = new PipeLogMessage
-                {
-                    Type = "LOG",
-                    Level = level,
-                    Message = message,
-                    Timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz"),
-                    Source = _source
-                };
-                var json = JsonSerializer.Serialize(logMessage);
-                _pipeWriter.WriteLine(json);
-                _pipeWriter.Flush();
-            }
+                Type = "LOG",
+                Level = level,
+                Message = message,
+                Timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz"),
+                Source = _source
+            };
+            var json = JsonSerializer.Serialize(logMessage);
+            _pipeWriter.WriteLinesToPipe(json);
         }
         catch (Exception ex)
         {
